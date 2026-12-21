@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+python-multipart
+google-genai
+faster-whisper
+livekit
+livekit-api
+edge-tts
+av
+numpy
+pytest
+httpx
+pillow
+imageio-ffmpeg

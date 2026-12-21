@@ -1,0 +1,183 @@
+// WhatsApp Linked Device bridge (Baileys) -> VisionClaw router, for a dedicated secondary account; only the primary number can trigger it.
+const fs = require('fs');
+const path = require('path');
+
+const ROUTER_URL = process.env.VISIONCLAW_URL || 'http://127.0.0.1:8000/visionclaw/webhook';
+const AUTH_DIR = path.join(__dirname, 'wa_auth');
+const MEDIA_DIR = '/tmp/visionclaw_media';
+const QR_PNG = path.join(__dirname, 'qr.png');
+const PRIMARY_JID = process.env.WA_PRIMARY_JID || '14164022641@s.whatsapp.net';
+// Personal number may arrive as phone JID or LID (157475059847180@lid).
+const ALLOWED_JIDS = new Set([PRIMARY_JID, '157475059847180@lid',
+  ...(process.env.WA_ALLOWED_JIDS || '').split(',').map((s) => s.trim()).filter(Boolean)]);
+const MEDIA_TTL_MS = 10 * 1000;
+const DEFAULT_MEDIA_PROMPT = 'Describe what is shown in this image or video concisely and highlight anything important or actionable';
+const mediaCache = new Map(); // sender jid -> { field, buf, mime, name, ts }
+
+const CHUNK_MAX = 110;
+const CHUNK_DELAY_MS = 2500;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Split text into one message per sentence; sentences longer than max are split at word boundaries (then hard cuts).
+function splitReply(text, max = CHUNK_MAX) {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const sentences = clean.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g)?.map((s) => s.trim()).filter(Boolean) || [clean];
+  const pieces = [];
+  for (const s of sentences) {
+    if (s.length <= max) { pieces.push(s); continue; }
+    let cur = '';
+    for (let w of s.split(' ')) {
+      while (w.length > max) { if (cur) { pieces.push(cur); cur = ''; } pieces.push(w.slice(0, max)); w = w.slice(max); }
+      if (!w) continue;
+      if (cur && (cur + ' ' + w).length > max) { pieces.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w;
+    }
+    if (cur) pieces.push(cur);
+  }
+  return pieces;
+}
+
+fs.mkdirSync(MEDIA_DIR, { recursive: true });
+
+(async () => {
+  const baileys = await import('@whiskeysockets/baileys');
+  const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
+  const { useMultiFileAuthState, DisconnectReason, downloadMediaMessage,
+          fetchLatestBaileysVersion, jidNormalizedUser } = baileys;
+  const qrTerm = require('qrcode-terminal');
+  const QRCode = require('qrcode');
+  const logger = require('pino')({ level: process.env.WA_LOG_LEVEL || 'warn' });
+
+  const sentIds = new Set(); // ids of our own replies (extra loop guard)
+
+  async function start() {
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    let version;
+    try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+    const sock = makeWASocket({ auth: state, logger, version, browser: ['VisionClaw', 'Chrome', '1.0'] });
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+      if (qr) {
+        console.log('\nScan with iPhone WhatsApp > Settings > Linked Devices > Link a Device:\n');
+        qrTerm.generate(qr, { small: true });
+        await QRCode.toFile(QR_PNG, qr, { width: 400 }).catch(() => {});
+        console.log(`QR also saved to ${QR_PNG}`);
+      }
+      if (connection === 'open') {
+        try { fs.unlinkSync(QR_PNG); } catch {}
+        console.log(`Connected as ${sock.user.id}${sock.user.lid ? ' / ' + sock.user.lid : ''}`);
+      }
+      if (connection === 'close') {
+        const code = lastDisconnect?.error?.output?.statusCode;
+        if (code === DisconnectReason.loggedOut) {
+          console.log('Logged out. Delete ./wa_auth and restart to re-link.');
+          process.exit(1);
+        }
+        console.log(`Connection closed (${code}), reconnecting...`);
+        setTimeout(start, 2000);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+      for (const msg of messages) {
+        try { await handle(msg); } catch (e) { console.error('handle error:', e.message); }
+      }
+    });
+
+    async function handle(msg) {
+      const jid = msg.key.remoteJid;
+      if (!jid) return;
+      // Sender may arrive as a LID; check the phone-number alternates too.
+      const candidates = [jid, msg.key.remoteJidAlt, msg.key.senderPn, msg.key.senderLid,
+                          msg.key.participant, msg.key.participantAlt]
+        .filter(Boolean).map((j) => jidNormalizedUser(j));
+      const allowed = candidates.some((c) => ALLOWED_JIDS.has(c));
+      const preview = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '')
+        .slice(0, 60);
+      console.log(`[incoming] id=${msg.key.id} remoteJid=${jid} fromMe=${!!msg.key.fromMe} ` +
+        `candidates=${JSON.stringify(candidates)} allowed=${allowed} ` +
+        `types=${Object.keys(msg.message || {}).join(',')} text=${JSON.stringify(preview)}`);
+      if (jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return;
+      if (sentIds.has(msg.key.id)) { console.log('[incoming] skip: own bot reply'); return; }
+      // Bridge is linked to the personal number itself, so self-chat messages are fromMe.
+      // Accept fromMe only in the self-chat; ignore our messages sent to other people.
+      if (msg.key.fromMe && !ALLOWED_JIDS.has(jidNormalizedUser(jid))) return;
+      if (!allowed) { console.log(`[incoming] ignored: sender not allowed`); return; }
+      let m = msg.message;
+      if (!m) return;
+      m = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m;
+
+      const text = (m.conversation || m.extendedTextMessage?.text ||
+                    m.imageMessage?.caption || m.videoMessage?.caption || '').trim();
+
+      let field = null, ext = null, mime = null;
+      if (m.audioMessage) { field = 'audio'; ext = 'ogg'; mime = 'audio/ogg'; }
+      else if (m.imageMessage) { field = 'image'; ext = 'jpg'; mime = 'image/jpeg'; }
+      else if (m.videoMessage) { field = 'video'; ext = 'mp4'; mime = 'video/mp4'; }
+      if (!text && !field) return;
+
+      let media = null;
+      if (field) {
+        const buf = await downloadMediaMessage({ ...msg, message: m }, 'buffer', {},
+          { logger, reuploadRequest: sock.updateMediaMessage });
+        const file = path.join(MEDIA_DIR, `${Date.now()}_${msg.key.id}.${ext}`);
+        fs.writeFileSync(file, buf);
+        media = { field, buf, mime, name: path.basename(file), ts: Date.now() };
+        console.log(`saved ${field}: ${file}`);
+      }
+
+      // Photo/video without caption: cache it, wait 10s for a follow-up question.
+      if (media && media.field !== 'audio' && !text) {
+        const prev = mediaCache.get(jid);
+        if (prev?.timer) clearTimeout(prev.timer);
+        media.msg = msg;
+        media.timer = setTimeout(() => {
+          if (mediaCache.get(jid) !== media) return;
+          mediaCache.delete(jid);
+          console.log(`no follow-up for ${jid} in ${MEDIA_TTL_MS / 1000}s; flushing ${media.field} with default prompt`);
+          route(jid, DEFAULT_MEDIA_PROMPT, media, null, media.msg)
+            .catch((e) => console.error('flush error:', e.message));
+        }, MEDIA_TTL_MS);
+        mediaCache.set(jid, media);
+        console.log(`cached ${media.field} for ${jid} (${MEDIA_TTL_MS / 1000}s)`);
+        return;
+      }
+
+      const cached = mediaCache.get(jid);
+      if (cached?.timer) clearTimeout(cached.timer);
+      mediaCache.delete(jid);
+      const visual = (media && media.field !== 'audio') ? media : (cached || null);
+      await route(jid, text, visual, media && media.field === 'audio' ? media : null, msg);
+    }
+
+    async function route(jid, text, visual, audio, quoted) {
+      const form = new FormData();
+      if (text) form.append('transcript', text);
+      for (const f of [visual, audio]) {
+        if (f) form.append(f.field, new Blob([f.buf], { type: f.mime }), f.name);
+      }
+      console.log(`-> router: ${text ? JSON.stringify(text.slice(0, 80)) : ''} ` +
+        `${[visual?.field, audio ? 'audio' : null].filter(Boolean).join('+')}`);
+      await sock.sendPresenceUpdate('composing', jid).catch(() => {});
+
+      let reply;
+      try {
+        const res = await fetch(ROUTER_URL, { method: 'POST', body: form, signal: AbortSignal.timeout(960000) });
+        const body = await res.json().catch(() => ({}));
+        reply = res.ok ? (body.tts_reply || '').trim() : `router error ${res.status}`;
+      } catch (e) { reply = `router unreachable: ${e.message}`; }
+      await sock.sendPresenceUpdate('paused', jid).catch(() => {});
+      if (!reply) return;
+      const chunks = splitReply(reply);
+      for (let i = 0; i < chunks.length; i++) {
+        if (i > 0) await sleep(CHUNK_DELAY_MS);
+        const sent = await sock.sendMessage(jid, { text: chunks[i] });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        console.log(`<- reply ${i + 1}/${chunks.length}: ${chunks[i]}`);
+      }
+    }
+  }
+  start();
+})();

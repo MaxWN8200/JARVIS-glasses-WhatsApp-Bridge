@@ -1,0 +1,40 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Node
+node_modules/
+
+# WhatsApp session / pairing (secret)
+wa_auth/
+qr.png
+
+# Binaries (livekit-server etc.)
+bin/
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Runtime
+*.log
+*.pid
+
+# Local test artifacts
+test_CAD/
+TestCAD/
+hello_glasses.txt
+iphone_live_success.txt
+iPhone_Live_success.txt
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

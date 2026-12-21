@@ -1,0 +1,547 @@
+"""VisionClaw -> Perplexity bridge with a 3-tier intent router."""
+import asyncio, base64, collections, glob, time, json, mimetypes, os, re, shutil, subprocess, uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import PlainTextResponse
+
+BASE_DIR = Path(__file__).resolve().parent
+MEDIA_DIR = Path("/tmp/visionclaw_media")
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+AGENT_WORKDIR = os.environ.get("VISIONCLAW_AGENT_DIR", str(BASE_DIR))
+WAKE_WORDS = ["agent", "computer", "antigravity", "workspace", "repo", "build", "fix", "code"]
+WAKE_RE = re.compile(r"\b(" + "|".join(WAKE_WORDS) + r")\b", re.I)
+TTS_INSTRUCTION = ("Answer for text-to-speech: plain text only, under 3 sentences, "
+                   "no markdown, no URLs, no citations or bracketed numbers.")
+
+
+def _which(name: str) -> Optional[str]:
+    p = shutil.which(name)
+    if p:
+        return p
+    for cand in glob.glob(os.path.expanduser(f"~/.perplexity/binaries/dynamic/*/bin/{name}")) + \
+            [os.path.expanduser(f"~/.local/bin/{name}")]:
+        if os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def ffmpeg_exe() -> str:
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    import imageio_ffmpeg  # static fallback, no sudo needed
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def clean_tts(text: str) -> str:
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\[\d+(?:,\s*\d+)*\]", "", text)
+    text = re.sub(r"[*`#>|]+|__", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    return " ".join(sentences[:3])
+
+
+app = FastAPI(title="VisionClaw Perplexity Bridge")
+_whisper = None
+
+
+def transcribe(path: str) -> str:
+    global _whisper
+    if _whisper is None:
+        from faster_whisper import WhisperModel
+        _whisper = WhisperModel("base.en", device="cpu", compute_type="int8")
+    # Decode via ffmpeg ourselves: faster-whisper's decode_audio passes
+    # metadata_errors= to av.open(), which newer PyAV releases reject.
+    import numpy as np
+    pcm = subprocess.run(
+        [ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-i", path,
+         "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
+        check=True, capture_output=True).stdout
+    samples = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    if samples.size == 0:
+        return ""
+    segments, _ = _whisper.transcribe(samples)
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+async def _save(upload: UploadFile, default_ext: str) -> Path:
+    ext = Path(upload.filename or "").suffix or default_ext
+    dest = MEDIA_DIR / f"{uuid.uuid4().hex}{ext}"
+    dest.write_bytes(await upload.read())
+    return dest
+
+
+# ---------------- tiers ----------------
+GEMINI_MODEL = os.environ.get("VISIONCLAW_GEMINI_MODEL", "gemini-3.5-flash-lite")
+_genai_client = None
+_genai_key = None
+
+
+def _get_genai_client():
+    global _genai_client, _genai_key
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(503, "GEMINI_API_KEY is not set; Gemini tier unavailable")
+    if _genai_client is None or _genai_key != api_key:
+        from google import genai
+        _genai_client = genai.Client(api_key=api_key)
+        _genai_key = api_key
+    return _genai_client
+
+
+def _guess_mime(path: Path, content_type: Optional[str], default: str) -> str:
+    if content_type and content_type != "application/octet-stream":
+        return content_type
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or default
+
+
+def run_computer(prompt: str, media: list[Path]) -> str:
+    exe = _which("perplexity")
+    if not exe:
+        raise HTTPException(500, "perplexity CLI not found")
+    if media:
+        prompt += "\n\nAttached media saved at: " + ", ".join(map(str, media))
+    cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", "here",
+           "--timeout", "15m", prompt]
+    for m in media:
+        cmd[3:3] = ["--attach", str(m)]
+    r = subprocess.run(cmd, cwd=AGENT_WORKDIR, capture_output=True, text=True,
+                       timeout=960, stdin=subprocess.DEVNULL)
+    out = (r.stdout or r.stderr).strip()
+    return clean_tts(out) or f"Agent finished with exit code {r.returncode}."
+
+
+def run_gemini(question: str, media: list[tuple[Path, str]]) -> str:
+    from google.genai import types
+    client = _get_genai_client()
+    contents = [
+        types.Part.from_bytes(data=path.read_bytes(), mime_type=mime)
+        for path, mime in media
+    ]
+    contents.append(question)
+    use_search = os.environ.get("VISIONCLAW_GEMINI_SEARCH", "1") != "0"
+    cfg_kwargs = {"system_instruction": TTS_INSTRUCTION}
+    if use_search:
+        cfg_kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+    try:
+        try:
+            resp = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+        except Exception as exc:
+            if use_search and ("429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)):
+                print(f"[visionclaw] Google Search grounding hit quota ({exc}); retrying without search tool.", flush=True)
+                resp = client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=contents,
+                    config=types.GenerateContentConfig(system_instruction=TTS_INSTRUCTION),
+                )
+            else:
+                raise
+    except Exception as exc:
+        raise HTTPException(502, f"Gemini API error: {exc}")
+    return clean_tts(getattr(resp, "text", None) or "") or "I could not find an answer to that."
+
+
+# ---------------- routing helpers ----------------
+def route_request(text: str, media: list[tuple[Path, str]]) -> dict:
+    if WAKE_RE.search(text):
+        return {"route_used": "computer_cli", "transcript": text,
+                "tts_reply": run_computer(text, [p for p, _ in media])}
+    if media:
+        return {"route_used": "gemini_vision", "transcript": text,
+                "tts_reply": run_gemini(text, media)}
+    return {"route_used": "gemini_search", "transcript": text,
+            "tts_reply": run_gemini(text, [])}
+
+
+def _save_data_url(value: Any) -> Optional[tuple[Path, str]]:
+    url = value.get("url") if isinstance(value, dict) else value
+    if not isinstance(url, str):
+        return None
+    m = re.match(r"^data:([^;,]+);base64,(.+)$", url.strip(), re.S)
+    if not m:
+        return None
+    mime = m.group(1).strip().lower()
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except ValueError:
+        raise HTTPException(400, "Invalid base64 image_url data")
+    ext = mimetypes.guess_extension(mime) or (".mp4" if mime.startswith("video/") else ".jpg")
+    if ext == ".jpe":
+        ext = ".jpg"
+    dest = MEDIA_DIR / f"{uuid.uuid4().hex}{ext}"
+    dest.write_bytes(raw)
+    return (dest, mime)
+
+
+def _extract_openclaw_payload(payload: dict) -> tuple[str, list[tuple[Path, str]]]:
+    sources: list[dict] = [payload]
+    for key in ("args", "arguments", "input", "parameters"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            sources.insert(0, nested)
+
+    texts: list[str] = []
+    media: list[tuple[Path, str]] = []
+
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for msg in reversed(messages):
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                texts.append(content.strip())
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = part.get("type")
+                    if ptype in ("text", "input_text") and isinstance(part.get("text"), str):
+                        if part["text"].strip():
+                            texts.append(part["text"].strip())
+                    elif ptype in ("image_url", "input_image"):
+                        saved = _save_data_url(part.get("image_url"))
+                        if saved:
+                            media.append(saved)
+            if texts or media:
+                break
+
+    if not texts:
+        for src in sources:
+            for key in ("task", "prompt", "query", "message", "transcript", "text"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    texts.append(val.strip())
+                    break
+            if texts:
+                break
+
+    for src in sources:
+        for key in ("image_url", "image"):
+            saved = _save_data_url(src.get(key))
+            if saved:
+                media.append(saved)
+        imgs = src.get("images")
+        if isinstance(imgs, list):
+            for item in imgs:
+                saved = _save_data_url(item)
+                if saved:
+                    media.append(saved)
+
+    text = " ".join(texts).strip()
+    if not text:
+        raise HTTPException(400, "Provide task, prompt, or a user message")
+    return text, media
+
+
+def _openclaw_response(routed: dict) -> dict:
+    reply = routed["tts_reply"]
+    return {
+        "ok": True,
+        "status": "ok",
+        "result": reply,
+        "reply": reply,
+        "choices": [{"message": {"role": "assistant", "content": reply}}],
+        "route_used": routed["route_used"],
+    }
+
+
+def _handshake_response() -> dict:
+    return {
+        "status": "ok",
+        "ok": True,
+        "connected": True,
+        "bridge": "visionclaw-perplexity",
+        "object": "list",
+        "data": [{"id": "visionclaw-bridge"}],
+    }
+
+
+async def _handle_openclaw_post(request: Request) -> dict:
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        text = ""
+        for key in ("transcript", "task", "prompt", "query", "message", "text"):
+            val = form.get(key)
+            if isinstance(val, str) and val.strip():
+                text = val.strip()
+                break
+        audio = form.get("audio")
+        if not text and audio is not None and hasattr(audio, "read"):
+            text = transcribe(str(await _save(audio, ".wav")))
+        if not text:
+            raise HTTPException(400, "Provide task, prompt, transcript, or audio file")
+        media: list[tuple[Path, str]] = []
+        for field, default_ext, default_mime in (
+            ("image", ".jpg", "image/jpeg"),
+            ("video", ".mp4", "video/mp4"),
+        ):
+            upload = form.get(field)
+            if upload is not None and hasattr(upload, "read"):
+                p = await _save(upload, default_ext)
+                media.append((p, _guess_mime(p, getattr(upload, "content_type", None), default_mime)))
+        return _openclaw_response(route_request(text, media))
+
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid JSON payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Expected JSON object")
+    text, media = _extract_openclaw_payload(payload)
+    return _openclaw_response(route_request(text, media))
+
+
+# ---------------- routes ----------------
+@app.get("/")
+@app.get("/health")
+@app.get("/api/health")
+@app.get("/status")
+@app.get("/v1/models")
+def health():
+    return _handshake_response()
+
+
+@app.get("/apps")
+def list_apps():
+    return {**_handshake_response(), "apps": []}
+
+
+@app.get("/tasks")
+def list_tasks(limit: int = 20):
+    return {**_handshake_response(), "tasks": [], "limit": limit}
+
+
+@app.get("/favicon.ico")
+@app.get("/apple-touch-icon.png")
+@app.get("/apple-touch-icon-precomposed.png")
+def icon_noop():
+    return Response(status_code=204)
+
+
+@app.post("/livekit-token")
+async def livekit_token(request: Request):
+    lk_url = os.environ.get("LIVEKIT_URL", "wss://tars.tail4f5325.ts.net:8443").strip()
+    lk_key = os.environ.get("LIVEKIT_API_KEY", "devkey").strip()
+    lk_secret = os.environ.get("LIVEKIT_API_SECRET", "secret").strip()
+    default_room = os.environ.get("LIVEKIT_ROOM", "visionclaw-room").strip()
+
+    body: dict[str, Any] = {}
+    try:
+        raw = await request.body()
+        if raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                body = parsed
+    except ValueError:
+        body = {}
+
+    room_name = str(body.get("room") or body.get("roomName") or default_room).strip() or default_room
+    identity = str(body.get("identity") or f"visionclaw-ios-{uuid.uuid4().hex[:8]}").strip()
+    metadata = {
+        k: body[k] for k in ("engine", "source", "profile")
+        if k in body and body[k] is not None
+    }
+
+    from datetime import timedelta
+    from livekit import api as lk_api
+
+    token_builder = (
+        lk_api.AccessToken(lk_key, lk_secret)
+        .with_identity(identity)
+        .with_name(identity)
+        .with_ttl(timedelta(hours=2))
+        .with_grants(
+            lk_api.VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+    )
+    if metadata:
+        token_builder = token_builder.with_metadata(json.dumps(metadata))
+    jwt_token = token_builder.to_jwt()
+
+    return {
+        "url": lk_url,
+        "room": room_name,
+        "token": jwt_token,
+        "serverUrl": lk_url,
+        "roomName": room_name,
+        "identity": identity,
+    }
+
+
+# ---------------- WhatsApp Cloud API ----------------
+WHATSAPP_VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "visionclaw_verify_123")
+WHATSAPP_ACCESS_TOKEN = os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip()
+WHATSAPP_PHONE_NUMBER_ID = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+WHATSAPP_GRAPH_BASE = os.environ.get("WHATSAPP_GRAPH_BASE", "https://graph.facebook.com/v21.0").rstrip("/")
+WA_MEDIA_TTL = 120.0
+_wa_pending: dict[str, tuple[float, Path, str]] = {}  # sender -> (ts, path, mime)
+_wa_log: "collections.deque[dict]" = collections.deque(maxlen=50)
+
+
+def _wa_headers() -> dict:
+    return {"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"}
+
+
+async def _wa_download(media_id: str, default_mime: str) -> tuple[Path, str]:
+    import httpx
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
+        meta = (await c.get(f"{WHATSAPP_GRAPH_BASE}/{media_id}", headers=_wa_headers()))
+        meta.raise_for_status()
+        info = meta.json()
+        mime = (info.get("mime_type") or default_mime).split(";")[0].strip()
+        data = await c.get(info["url"], headers=_wa_headers())
+        data.raise_for_status()
+    ext = mimetypes.guess_extension(mime) or ""
+    if mime == "audio/ogg":
+        ext = ".ogg"
+    dest = MEDIA_DIR / f"wa_{uuid.uuid4().hex}{ext}"
+    dest.write_bytes(data.content)
+    return dest, mime
+
+
+async def _wa_send(to: str, text: str) -> None:
+    entry = {"to": to, "text": text, "sent": False}
+    _wa_log.append(entry)
+    if not (WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID):
+        print(f"[whatsapp] no credentials, reply to {to}: {text}", flush=True)
+        return
+    import httpx
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(f"{WHATSAPP_GRAPH_BASE}/{WHATSAPP_PHONE_NUMBER_ID}/messages",
+                         headers=_wa_headers(),
+                         json={"messaging_product": "whatsapp", "to": to, "type": "text",
+                               "text": {"body": text[:4096]}})
+    entry["sent"] = r.is_success
+    if not r.is_success:
+        print(f"[whatsapp] send failed {r.status_code}: {r.text}", flush=True)
+
+
+def _wa_take_pending(sender: str) -> list[tuple[Path, str]]:
+    item = _wa_pending.pop(sender, None)
+    if item and time.time() - item[0] <= WA_MEDIA_TTL:
+        return [(item[1], item[2])]
+    return []
+
+
+async def _wa_handle_message(msg: dict) -> None:
+    sender = msg.get("from", "")
+    mtype = msg.get("type")
+    try:
+        text, media = "", []
+        if mtype == "text":
+            text = (msg.get("text") or {}).get("body", "").strip()
+        elif mtype == "audio":
+            path, _ = await _wa_download(msg["audio"]["id"], "audio/ogg")
+            text = await asyncio.to_thread(transcribe, str(path))
+        elif mtype in ("image", "video"):
+            obj = msg[mtype]
+            path, mime = await _wa_download(obj["id"], "image/jpeg" if mtype == "image" else "video/mp4")
+            caption = (obj.get("caption") or "").strip()
+            if not caption:
+                _wa_pending[sender] = (time.time(), path, mime)
+                _wa_log.append({"to": sender, "cached_media": str(path)})
+                return
+            text, media = caption, [(path, mime)]
+        else:
+            return
+        if not text:
+            _wa_log.append({"from": sender, "type": mtype, "transcript": "", "skipped": "empty"})
+            return
+        if not media:
+            media = _wa_take_pending(sender)
+        routed = await asyncio.to_thread(route_request, text, media)
+        routed["media"] = [str(p) for p, _ in media]
+        print(f"[whatsapp] {sender} -> {routed['route_used']}", flush=True)
+        _wa_log.append({"from": sender, **routed})
+        await _wa_send(sender, routed["tts_reply"])
+    except Exception as e:  # never let background failures go silent
+        print(f"[whatsapp] error handling {mtype} from {sender}: {e!r}", flush=True)
+        _wa_log.append({"from": sender, "error": repr(e)})
+        if sender and mtype in ("text", "audio", "image", "video"):
+            try:
+                await _wa_send(sender, "Sorry, I couldn't process that message. Please try again.")
+            except Exception:
+                pass
+
+
+async def _wa_process(payload: dict) -> None:
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            for msg in (change.get("value") or {}).get("messages", []) or []:
+                await _wa_handle_message(msg)
+
+
+@app.get("/whatsapp/webhook")
+def whatsapp_verify(request: Request):
+    q = request.query_params
+    if q.get("hub.mode") == "subscribe" and q.get("hub.verify_token") == WHATSAPP_VERIFY_TOKEN:
+        return PlainTextResponse(q.get("hub.challenge", ""), status_code=200)
+    return PlainTextResponse("Forbidden", status_code=403)
+
+
+@app.post("/whatsapp/webhook")
+async def whatsapp_incoming(request: Request, background: BackgroundTasks):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    background.add_task(_wa_process, payload)
+    return PlainTextResponse("OK", status_code=200)
+
+
+@app.get("/whatsapp/debug")
+def whatsapp_debug():
+    return {"log": list(_wa_log), "pending": {k: str(v[1]) for k, v in _wa_pending.items()}}
+
+
+@app.post("/visionclaw/webhook")
+async def webhook(transcript: Optional[str] = Form(None),
+                  audio: Optional[UploadFile] = File(None),
+                  image: Optional[UploadFile] = File(None),
+                  video: Optional[UploadFile] = File(None)):
+    text = (transcript or "").strip()
+    if not text and audio is not None:
+        text = transcribe(str(await _save(audio, ".wav")))
+    if not text:
+        raise HTTPException(400, "Provide a transcript or audio file")
+
+    media: list[tuple[Path, str]] = []
+    if image is not None:
+        p = await _save(image, ".jpg")
+        media.append((p, _guess_mime(p, image.content_type, "image/jpeg")))
+    if video is not None:
+        p = await _save(video, ".mp4")
+        media.append((p, _guess_mime(p, video.content_type, "video/mp4")))
+
+    return route_request(text, media)
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    return await _handle_openclaw_post(request)
+
+
+@app.post("/tools/invoke")
+async def tools_invoke(request: Request):
+    return await _handle_openclaw_post(request)
+
+
+@app.post("/{full_path:path}")
+async def catch_all_post(full_path: str, request: Request):
+    return await _handle_openclaw_post(request)
