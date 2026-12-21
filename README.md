@@ -1,44 +1,44 @@
-# VisionClaw Perplexity Bridge
+# JARVIS Glasses WhatsApp Bridge
 
-A voice/vision assistant bridge for Ray-Ban Meta glasses. Requests arrive by WhatsApp (sent hands-free from the glasses) or from the VisionClaw phone app over LiveKit, are routed through a 3-tier credit-saving router, and answered with short, TTS-friendly replies.
+A WhatsApp assistant bridge for Ray-Ban Meta glasses. A Baileys linked device on a dedicated WhatsApp Business account listens for incoming messages (`fromMe == false`) from the owner's personal number only (phone JID or `@lid`). Text, voice notes, photos and videos are forwarded to `visionclaw_router.py`, which routes them through a 3-tier router, and the reply is sent back as short single-sentence messages the glasses can read aloud.
 
 ## Architecture
 
 ```
-Ray-Ban Meta glasses ──"Hey Meta, send a WhatsApp…"──▶ WhatsApp (self-chat)
-                                                          │
-                              whatsapp_baileys_bridge.js  (Baileys linked device, Node)
-                                                          │  POST /visionclaw/webhook
-VisionClaw iOS/Android ──LiveKit (WebRTC over Tailscale)──▶ livekit_agent.py
-                                                          │  (Whisper STT, edge-tts)
-                                                          ▼
+Ray-Ban Meta glasses --"Hey Meta, send a WhatsApp..."--> personal WhatsApp number
+                                                           |  message to Business account
+                              whatsapp_baileys_bridge.js  (Baileys linked device on the Business account)
+                                - accepts only fromMe == false from WA_PRIMARY_JID / WA_ALLOWED_JIDS
+                                - captionless photo/video: waits 5 s for a question, then auto-describes
+                                - replies: one sentence per message, CHUNK_MAX = 110, CHUNK_DELAY_MS = 2500
+                                                           |  POST /visionclaw/webhook
                               visionclaw_router.py  (FastAPI, port 8000)
-                                ├─ Tier 1: Gemini + Google Search grounding  (text)
-                                ├─ Tier 2: Gemini vision                     (image/video)
-                                └─ Tier 3: Perplexity Computer CLI           (wake word)
+                                |- Tier 1: computer_cli   Perplexity Computer CLI (wake word)
+                                |- Tier 2: gemini_vision  Gemini multimodal (image/video)
+                                '- Tier 3: gemini_search  Gemini + Google Search grounding (text)
 ```
 
 | File | Role |
 |------|------|
-| `visionclaw_router.py` | FastAPI app: `/visionclaw/webhook`, OpenClaw-compatible `/v1/chat/completions` and `/tools/invoke`, `/livekit-token`, `/health`, plus legacy WhatsApp Cloud API webhook (`/whatsapp/webhook`). |
-| `livekit_agent.py` | LiveKit participant: receives audio/video from the VisionClaw app, transcribes with faster-whisper, calls the router, speaks replies with edge-tts. |
-| `whatsapp_baileys_bridge.js` | WhatsApp linked-device bridge (Baileys). Listens to allowed JIDs (self-chat), forwards text/voice/images to the router, sends replies back. |
-| `restart.sh` | Stops and restarts livekit-server, uvicorn, the LiveKit agent and the WhatsApp bridge. |
-| `test_simulator.py` | pytest end-to-end tests against a running bridge. |
+| `whatsapp_baileys_bridge.js` | WhatsApp linked-device bridge (Baileys). Filters to incoming messages from the personal number, handles media and the 5-second auto-describe timer, chunks and sends replies. |
+| `visionclaw_router.py` | FastAPI router: `/visionclaw/webhook`, `/health`, plus OpenClaw-compatible and LiveKit endpoints shared with the VisionClaw build. |
+| `livekit_agent.py` | Optional LiveKit voice path for the VisionClaw phone app (shared with JARVIS-glasses-VisionClaw-Bridge). |
+| `restart.sh` | Restarts the router, the WhatsApp bridge and optional LiveKit services. |
+| `test_simulator.py` | pytest end-to-end tests against a running router. |
 
-## 3-tier credit-saving routing
+## 3-tier routing
 
-`route_request()` picks the cheapest tier that can answer:
+`route_request()` picks the tier per request:
 
-1. `gemini_search` – plain questions go to Gemini with Google Search grounding (falls back to no-search on a 429/quota error).
-2. `gemini_vision` – requests with an image or video go to Gemini multimodal.
-3. `computer_cli` – only when a wake word is present (`agent`, `computer`, `antigravity`, `workspace`, `repo`, `build`, `fix`, `code`) is the request sent to `perplexity computer exec --device here`, which runs an agent on this machine. This is the only tier that spends Perplexity Computer credits.
+1. `computer_cli` - when a wake word is present (`agent`, `computer`, `antigravity`, `workspace`, `repo`, `build`, `fix`, `code`), the request goes to `perplexity computer exec --device here`. This is the only tier that spends Perplexity Computer credits.
+2. `gemini_vision` - requests with an image or video go to Gemini multimodal.
+3. `gemini_search` - all other questions go to Gemini with Google Search grounding (falls back to no-search on a 429/quota error).
 
 All replies pass through `clean_tts()`: URLs, citation markers and markdown are removed and the answer is cut to 3 sentences.
 
 ## 110-character TTS chunking
 
-The glasses read incoming WhatsApp messages aloud and cut off long ones. The bridge's `splitReply()` sends one message per sentence, and splits any sentence longer than `CHUNK_MAX = 110` characters at word boundaries (hard-cutting single overlong words), so each message is read in full.
+The glasses read incoming WhatsApp messages aloud and cut off long ones. The bridge's `splitReply()` sends one message per sentence, and splits any sentence longer than `CHUNK_MAX = 110` characters at word boundaries (hard-cutting single overlong words), and waits `CHUNK_DELAY_MS = 2500` ms between messages, so each one is read in full.
 
 ## Setup
 
@@ -58,7 +58,7 @@ export WA_ALLOWED_JIDS=<number>@s.whatsapp.net,<lid>@lid
 ./restart.sh
 ```
 
-On first run, scan `qr.png` (or the terminal QR) from WhatsApp > Linked devices. The session is stored in `wa_auth/` (ignored by git; treat it as a secret).
+On first run, scan `qr.png` (or the terminal QR) with the WhatsApp Business app > Linked devices. The session is stored in `wa_auth/` (ignored by git; treat it as a secret).
 
 ### Environment variables
 
@@ -68,7 +68,7 @@ On first run, scan `qr.png` (or the terminal QR) from WhatsApp > Linked devices.
 | `VISIONCLAW_GEMINI_MODEL`, `VISIONCLAW_GEMINI_SEARCH=0` | Model override / disable search grounding |
 | `VISIONCLAW_AGENT_DIR` | Working directory for Computer CLI tasks |
 | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | LiveKit server (defaults to local `--dev` server) |
-| `WA_PRIMARY_JID`, `WA_ALLOWED_JIDS` | WhatsApp chats the bridge answers |
+| `WA_PRIMARY_JID`, `WA_ALLOWED_JIDS` | Personal number (phone JID and LID) allowed to send requests |
 | `VISIONCLAW_URL` | Router URL used by the WhatsApp bridge |
 | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN` | Optional legacy WhatsApp Cloud API webhook |
 

@@ -10,7 +10,7 @@ const PRIMARY_JID = process.env.WA_PRIMARY_JID || '14164022641@s.whatsapp.net';
 // Personal number may arrive as phone JID or LID (157475059847180@lid).
 const ALLOWED_JIDS = new Set([PRIMARY_JID, '157475059847180@lid',
   ...(process.env.WA_ALLOWED_JIDS || '').split(',').map((s) => s.trim()).filter(Boolean)]);
-const MEDIA_TTL_MS = 10 * 1000;
+const MEDIA_TTL_MS = 5 * 1000; // auto-describe captionless photo/video after 5s
 const DEFAULT_MEDIA_PROMPT = 'Describe what is shown in this image or video concisely and highlight anything important or actionable';
 const mediaCache = new Map(); // sender jid -> { field, buf, mime, name, ts }
 
@@ -101,9 +101,9 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         `types=${Object.keys(msg.message || {}).join(',')} text=${JSON.stringify(preview)}`);
       if (jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return;
       if (sentIds.has(msg.key.id)) { console.log('[incoming] skip: own bot reply'); return; }
-      // Bridge is linked to the personal number itself, so self-chat messages are fromMe.
-      // Accept fromMe only in the self-chat; ignore our messages sent to other people.
-      if (msg.key.fromMe && !ALLOWED_JIDS.has(jidNormalizedUser(jid))) return;
+      // Bridge is linked to the WhatsApp Business account; only incoming messages
+      // (fromMe == false) from the personal number are handled.
+      if (msg.key.fromMe) return;
       if (!allowed) { console.log(`[incoming] ignored: sender not allowed`); return; }
       let m = msg.message;
       if (!m) return;
@@ -128,7 +128,7 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         console.log(`saved ${field}: ${file}`);
       }
 
-      // Photo/video without caption: cache it, wait 10s for a follow-up question.
+      // Photo/video without caption: cache it, wait 5s for a follow-up question.
       if (media && media.field !== 'audio' && !text) {
         const prev = mediaCache.get(jid);
         if (prev?.timer) clearTimeout(prev.timer);
