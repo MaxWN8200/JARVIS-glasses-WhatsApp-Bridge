@@ -38,3 +38,6 @@ iPhone_Live_success.txt
 Thumbs.db
 .vscode/
 .idea/
+
+# Saved articles for Perplexity Projects
+saved_articles/
