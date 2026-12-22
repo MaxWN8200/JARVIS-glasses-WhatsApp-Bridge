@@ -23,11 +23,6 @@ COMPUTER_INSTRUCTION = ("If the user asks to save or add a URL, link, or web art
                         "browser, and do NOT attempt to upload the file to a Project via the CLI or any headless method, "
                         "because headless sessions lack Project upload permissions. Finish by confirming the saved "
                         "filename in one short sentence.")
-FOLLOWUP_RE = re.compile(r"(linked|added|attached|moved).{0,120}(project|space)", re.I | re.S)
-FOLLOWUP_NEED_RE = re.compile(r"(next (turn|message)|follow[- ]?up|unlock|once .{0,40}(available|unlocked)|"
-                              r"not (yet )?available|send (another|a new) message)", re.I)
-TASK_ID_RE = re.compile(r"/computer/tasks/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
-UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 
 
 def _which(name: str) -> Optional[str]:
@@ -113,33 +108,6 @@ def _guess_mime(path: Path, content_type: Optional[str], default: str) -> str:
     return guessed or default
 
 
-def _session_id_from_events(path: Path) -> Optional[str]:
-    try:
-        for line in path.read_text(errors="ignore").splitlines():
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            stack = [ev]
-            while stack:
-                cur = stack.pop()
-                if isinstance(cur, dict):
-                    for k, v in cur.items():
-                        if k in ("session_id", "sessionId", "thread_id", "task_id") and isinstance(v, str) \
-                                and UUID_RE.fullmatch(v):
-                            return v
-                        stack.append(v)
-                elif isinstance(cur, list):
-                    stack.extend(cur)
-    except OSError:
-        pass
-    return None
-
-
-def _needs_followup(out: str) -> bool:
-    return bool(FOLLOWUP_RE.search(out) and FOLLOWUP_NEED_RE.search(out))
-
-
 def run_computer(prompt: str, media: list[Path]) -> str:
     exe = _which("perplexity")
     if not exe:
@@ -156,21 +124,6 @@ def run_computer(prompt: str, media: list[Path]) -> str:
     r = subprocess.run(cmd, cwd=AGENT_WORKDIR, capture_output=True, text=True,
                        timeout=960, stdin=subprocess.DEVNULL)
     out = (r.stdout or r.stderr).strip()
-    full = f"{r.stdout or ''}\n{r.stderr or ''}"
-    if _needs_followup(full):
-        m = TASK_ID_RE.search(full)
-        sid = m.group(1) if m else _session_id_from_events(events)
-        if sid:
-            print(f"[visionclaw] Task {sid} was just linked to a Project; running follow-up upload turn.", flush=True)
-            follow = ("The task is now linked to the Project and file uploads should be unlocked. Finish uploading "
-                      f"the .md article file you saved in {SAVED_ARTICLES_DIR} into the Project sources now, "
-                      "then confirm briefly.")
-            r2 = subprocess.run([exe, "computer", "exec", "--on-interaction", "deny", "--timeout", "15m",
-                                 "--resume", sid, follow], cwd=AGENT_WORKDIR, capture_output=True,
-                                text=True, timeout=960, stdin=subprocess.DEVNULL)
-            out = (r2.stdout or r2.stderr).strip() or out
-        else:
-            print("[visionclaw] Follow-up needed but no task ID found in CLI output.", flush=True)
     events.unlink(missing_ok=True)
     return clean_tts(out) or f"Agent finished with exit code {r.returncode}."
 
