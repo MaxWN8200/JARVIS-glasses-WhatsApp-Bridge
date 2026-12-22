@@ -26,7 +26,19 @@ COMPUTER_INSTRUCTION = ("Never open a browser. Whenever the user asks to save or
                         f"needed. If '{DRIVE_SOURCES_DIR.parent}' is mounted, also save a copy to "
                         f"'{DRIVE_SOURCES_DIR}/<Project_Folder>/<slug>.md'. Never save in /tmp. Then run "
                         f"'cd \"{PROJECT_SOURCES_REPO}\" && git add . && git commit -m \"Add <slug>\" && git push'. "
-                        "Finish by confirming the saved filename and Project folder in one short sentence.")
+                        "Finish by confirming the saved filename and Project folder in one short sentence.\n\n"
+                        "CAD ENGINEERING: Whenever the user asks to design, generate, modify, or inspect a 3D part or "
+                        "CAD file, first check whether Autodesk's built-in Fusion MCP server is running on the Windows "
+                        "host: get the gateway IP from 'ip route show default' and probe http://<gateway_ip>:8765/mcp "
+                        "and http://<gateway_ip>:27182/mcp. <part_name> is a short lowercase snake_case name for the "
+                        "part. If Fusion MCP is reachable: connect to the live Fusion session via MCP, build or modify "
+                        "the parametric model directly inside Fusion, export both ./TestCAD/<part_name>/<part_name>.step "
+                        "and ./TestCAD/<part_name>/<part_name>.stl, and capture a viewport screenshot check if available. "
+                        "If Fusion MCP is not reachable: generate the parametric B-Rep model headlessly with build123d "
+                        "(never raw triangle math), validate that the exported mesh is manifold/watertight with trimesh, "
+                        "and export both ./TestCAD/<part_name>/<part_name>.step and ./TestCAD/<part_name>/<part_name>.stl, "
+                        "creating the folder if needed. Finish by concisely confirming the saved file paths, which "
+                        "path was used (Fusion MCP or build123d), and the key dimensions.")
 
 PROJECT_SOURCE_RE = re.compile(
     r"\b(add|save|upload|put|attach|import)\b.*\b(url|link|article|file|page|pdf|doc|document|https?://\S+)\b"
