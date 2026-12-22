@@ -15,14 +15,24 @@ WAKE_RE = re.compile(r"\b(" + "|".join(WAKE_WORDS) + r")\b", re.I)
 TTS_INSTRUCTION = ("Answer for text-to-speech: plain text only, under 3 sentences, "
                    "no markdown, no URLs, no citations or bracketed numbers.")
 SAVED_ARTICLES_DIR = BASE_DIR / "saved_articles"
-COMPUTER_INSTRUCTION = ("If the user asks to save or add a URL, link, or web article to a Perplexity Project, Space, or "
-                        "research folder, fetch the clean article body (no navigation, ads, or boilerplate) and write it as "
-                        "a well-formatted Markdown file with the title, source URL, and headings to "
+COMPUTER_INSTRUCTION = ("If the user asks to add a URL, link, article, or file to a Perplexity Project or Space's sources, "
+                        "first fetch the clean article body (no navigation, ads, or boilerplate) and save it as a "
+                        "well-formatted Markdown file with the title, source URL, and headings to "
                         f"./saved_articles/<slug>.md ({SAVED_ARTICLES_DIR}/<slug>.md), where <slug> is a short lowercase "
-                        "hyphenated version of the article title. Never save it in /tmp or anywhere else. Do NOT open a "
-                        "browser, and do NOT attempt to upload the file to a Project via the CLI or any headless method, "
-                        "because headless sessions lack Project upload permissions. Finish by confirming the saved "
-                        "filename in one short sentence.")
+                        "hyphenated version of the title. Never save it in /tmp or anywhere else. Then open "
+                        "https://perplexity.ai in the signed-in browser, navigate to that Project's permanent Sources "
+                        "tab, and upload the .md file (or paste the link) directly into the Project's permanent Sources, "
+                        "not just as a chat attachment. Finish by confirming the saved filename and that it was added "
+                        "to the Project's Sources in one short sentence.")
+
+PROJECT_SOURCE_RE = re.compile(
+    r"\b(add|save|upload|put|attach|import)\b.*\b(url|link|article|file|page|pdf|doc|document|https?://\S+)\b"
+    r".*\b(project|space)\b|\b(project|space)\b.*\b(source|sources)\b",
+    re.IGNORECASE | re.DOTALL)
+
+
+def is_project_source_request(prompt: str) -> bool:
+    return bool(PROJECT_SOURCE_RE.search(prompt or ""))
 
 
 def _which(name: str) -> Optional[str]:
@@ -113,14 +123,20 @@ def run_computer(prompt: str, media: list[Path]) -> str:
     if not exe:
         raise HTTPException(500, "perplexity CLI not found")
     SAVED_ARTICLES_DIR.mkdir(parents=True, exist_ok=True)
+    cloud = is_project_source_request(prompt)
+    device = "cloud" if cloud else "here"
     prompt = f"{COMPUTER_INSTRUCTION}\n\nUser request: {prompt}"
     if media:
         prompt += "\n\nAttached media saved at: " + ", ".join(map(str, media))
     events = MEDIA_DIR / f"events_{uuid.uuid4().hex}.jsonl"
-    cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", "here",
+    cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", device,
            "--timeout", "15m", "--events-file", str(events), prompt]
     for m in media:
         cmd[3:3] = ["--attach", str(m)]
+    if cloud:
+        # Cloud uses the signed-in Perplexity browser; ship any locally saved articles along.
+        for f in sorted(SAVED_ARTICLES_DIR.glob("*.md")):
+            cmd[3:3] = ["--attach", str(f)]
     r = subprocess.run(cmd, cwd=AGENT_WORKDIR, capture_output=True, text=True,
                        timeout=960, stdin=subprocess.DEVNULL)
     out = (r.stdout or r.stderr).strip()
