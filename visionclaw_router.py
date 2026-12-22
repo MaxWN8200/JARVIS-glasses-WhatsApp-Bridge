@@ -15,13 +15,14 @@ WAKE_RE = re.compile(r"\b(" + "|".join(WAKE_WORDS) + r")\b", re.I)
 TTS_INSTRUCTION = ("Answer for text-to-speech: plain text only, under 3 sentences, "
                    "no markdown, no URLs, no citations or bracketed numbers.")
 SAVED_ARTICLES_DIR = BASE_DIR / "saved_articles"
-COMPUTER_INSTRUCTION = ("If the user asks to save or add a URL, link, or web article to a Perplexity Project or Space, "
-                        "fetch the clean article body locally into a well-formatted .md file (with title, source URL, "
-                        "and headings). ALWAYS save that .md file inside ./saved_articles/ in the project directory "
-                        f"({SAVED_ARTICLES_DIR}), never in /tmp or anywhere else, so it is visible in VSCode. Then upload "
-                        "that .md file to the Project sources, since raw URLs cannot be added directly via CLI tools. "
-                        "If you must first link this task to the Project and file uploads only unlock on the next turn, "
-                        "say so explicitly, state the saved .md path, and include the task URL.")
+COMPUTER_INSTRUCTION = ("If the user asks to save or add a URL, link, or web article to a Perplexity Project, Space, or "
+                        "research folder, fetch the clean article body (no navigation, ads, or boilerplate) and write it as "
+                        "a well-formatted Markdown file with the title, source URL, and headings to "
+                        f"./saved_articles/<slug>.md ({SAVED_ARTICLES_DIR}/<slug>.md), where <slug> is a short lowercase "
+                        "hyphenated version of the article title. Never save it in /tmp or anywhere else. Do NOT open a "
+                        "browser, and do NOT attempt to upload the file to a Project via the CLI or any headless method, "
+                        "because headless sessions lack Project upload permissions. Finish by confirming the saved "
+                        "filename in one short sentence.")
 FOLLOWUP_RE = re.compile(r"(linked|added|attached|moved).{0,120}(project|space)", re.I | re.S)
 FOLLOWUP_NEED_RE = re.compile(r"(next (turn|message)|follow[- ]?up|unlock|once .{0,40}(available|unlocked)|"
                               r"not (yet )?available|send (another|a new) message)", re.I)
