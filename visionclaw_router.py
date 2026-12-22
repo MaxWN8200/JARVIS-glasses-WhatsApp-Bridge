@@ -15,15 +15,17 @@ WAKE_RE = re.compile(r"\b(" + "|".join(WAKE_WORDS) + r")\b", re.I)
 TTS_INSTRUCTION = ("Answer for text-to-speech: plain text only, under 3 sentences, "
                    "no markdown, no URLs, no citations or bracketed numbers.")
 SAVED_ARTICLES_DIR = BASE_DIR / "saved_articles"
-COMPUTER_INSTRUCTION = ("If the user asks to add a URL, link, article, or file to a Perplexity Project or Space's sources, "
-                        "first fetch the clean article body (no navigation, ads, or boilerplate) and save it as a "
-                        "well-formatted Markdown file with the title, source URL, and headings to "
-                        f"./saved_articles/<slug>.md ({SAVED_ARTICLES_DIR}/<slug>.md), where <slug> is a short lowercase "
-                        "hyphenated version of the title. Never save it in /tmp or anywhere else. Then open "
-                        "https://perplexity.ai in the signed-in browser, navigate to that Project's permanent Sources "
-                        "tab, and upload the .md file (or paste the link) directly into the Project's permanent Sources, "
-                        "not just as a chat attachment. Finish by confirming the saved filename and that it was added "
-                        "to the Project's Sources in one short sentence.")
+DRIVE_SOURCES_DIR = Path("/mnt/g/My Drive/JARVIS/Files/Perplexity_Sources")
+COMPUTER_INSTRUCTION = ("Never open a browser. Whenever the user asks to save or add a URL, link, or article to a "
+                        "Perplexity Project (e.g. 'Theoretical Physicist'), fetch the clean article body (no navigation, "
+                        "ads, or boilerplate) and write it as a well-formatted Markdown file with the title, source URL, "
+                        "and headings. Save it directly to "
+                        f"'{DRIVE_SOURCES_DIR}/<Project_Folder>/<slug>.md', where <Project_Folder> is the Project name "
+                        "with spaces converted to underscores (e.g. 'Theoretical_Physicist'); create the subfolder if it "
+                        "doesn't exist. <slug> is a short lowercase hyphenated version of the title. Also keep a backup "
+                        f"copy at ./saved_articles/<slug>.md ({SAVED_ARTICLES_DIR}/<slug>.md). Never save in /tmp. Google "
+                        "Drive for Desktop syncs the file. Finish by confirming the saved filename and Project folder in "
+                        "one short sentence.")
 
 PROJECT_SOURCE_RE = re.compile(
     r"\b(add|save|upload|put|attach|import)\b.*\b(url|link|article|file|page|pdf|doc|document|https?://\S+)\b"
@@ -123,20 +125,14 @@ def run_computer(prompt: str, media: list[Path]) -> str:
     if not exe:
         raise HTTPException(500, "perplexity CLI not found")
     SAVED_ARTICLES_DIR.mkdir(parents=True, exist_ok=True)
-    cloud = is_project_source_request(prompt)
-    device = "cloud" if cloud else "here"
     prompt = f"{COMPUTER_INSTRUCTION}\n\nUser request: {prompt}"
     if media:
         prompt += "\n\nAttached media saved at: " + ", ".join(map(str, media))
     events = MEDIA_DIR / f"events_{uuid.uuid4().hex}.jsonl"
-    cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", device,
+    cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", "here",
            "--timeout", "15m", "--events-file", str(events), prompt]
     for m in media:
         cmd[3:3] = ["--attach", str(m)]
-    if cloud:
-        # Cloud uses the signed-in Perplexity browser; ship any locally saved articles along.
-        for f in sorted(SAVED_ARTICLES_DIR.glob("*.md")):
-            cmd[3:3] = ["--attach", str(f)]
     r = subprocess.run(cmd, cwd=AGENT_WORKDIR, capture_output=True, text=True,
                        timeout=960, stdin=subprocess.DEVNULL)
     out = (r.stdout or r.stderr).strip()
