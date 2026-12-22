@@ -14,6 +14,10 @@ WAKE_WORDS = ["agent", "computer", "antigravity", "workspace", "repo", "build", 
 WAKE_RE = re.compile(r"\b(" + "|".join(WAKE_WORDS) + r")\b", re.I)
 TTS_INSTRUCTION = ("Answer for text-to-speech: plain text only, under 3 sentences, "
                    "no markdown, no URLs, no citations or bracketed numbers.")
+COMPUTER_INSTRUCTION = ("If the user asks to add a URL, link, or web article to a Perplexity Project or Space, "
+                        "fetch the clean article body locally into a well-formatted .md file (with title, source URL, "
+                        "and headings) and upload that .md file to the Project sources, since raw URLs cannot be "
+                        "added directly via CLI tools.")
 
 
 def _which(name: str) -> Optional[str]:
@@ -103,6 +107,7 @@ def run_computer(prompt: str, media: list[Path]) -> str:
     exe = _which("perplexity")
     if not exe:
         raise HTTPException(500, "perplexity CLI not found")
+    prompt = f"{COMPUTER_INSTRUCTION}\n\nUser request: {prompt}"
     if media:
         prompt += "\n\nAttached media saved at: " + ", ".join(map(str, media))
     cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", "here",
