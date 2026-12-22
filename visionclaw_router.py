@@ -16,16 +16,17 @@ TTS_INSTRUCTION = ("Answer for text-to-speech: plain text only, under 3 sentence
                    "no markdown, no URLs, no citations or bracketed numbers.")
 SAVED_ARTICLES_DIR = BASE_DIR / "saved_articles"
 DRIVE_SOURCES_DIR = Path("/mnt/g/My Drive/JARVIS/Files/Perplexity_Sources")
-COMPUTER_INSTRUCTION = ("Never open a browser. Whenever the user asks to save or add a URL, link, or article to a "
-                        "Perplexity Project (e.g. 'Theoretical Physicist'), fetch the clean article body (no navigation, "
-                        "ads, or boilerplate) and write it as a well-formatted Markdown file with the title, source URL, "
-                        "and headings. Save it directly to "
-                        f"'{DRIVE_SOURCES_DIR}/<Project_Folder>/<slug>.md', where <Project_Folder> is the Project name "
-                        "with spaces converted to underscores (e.g. 'Theoretical_Physicist'); create the subfolder if it "
-                        "doesn't exist. <slug> is a short lowercase hyphenated version of the title. Also keep a backup "
-                        f"copy at ./saved_articles/<slug>.md ({SAVED_ARTICLES_DIR}/<slug>.md). Never save in /tmp. Google "
-                        "Drive for Desktop syncs the file. Finish by confirming the saved filename and Project folder in "
-                        "one short sentence.")
+PROJECT_SOURCES_REPO = Path("/mnt/c/Users/maxne/.gemini/test/JARVIS-Project-Sources")
+COMPUTER_INSTRUCTION = ("Never open a browser. Whenever the user asks to save or add a URL, link, or article for a "
+                        "Project (e.g. 'Theoretical Physicist'), fetch the clean article body (no navigation, ads, or "
+                        "boilerplate) and write it as a well-formatted Markdown file <slug>.md with the title, source "
+                        "URL, and headings. <Project_Folder> is the Project name with spaces converted to underscores "
+                        "(e.g. 'Theoretical_Physicist'); <slug> is a short lowercase hyphenated version of the title. "
+                        f"Save it to '{PROJECT_SOURCES_REPO}/<Project_Folder>/<slug>.md', creating the subfolder if "
+                        f"needed. If '{DRIVE_SOURCES_DIR.parent}' is mounted, also save a copy to "
+                        f"'{DRIVE_SOURCES_DIR}/<Project_Folder>/<slug>.md'. Never save in /tmp. Then run "
+                        f"'cd \"{PROJECT_SOURCES_REPO}\" && git add . && git commit -m \"Add <slug>\" && git push'. "
+                        "Finish by confirming the saved filename and Project folder in one short sentence.")
 
 PROJECT_SOURCE_RE = re.compile(
     r"\b(add|save|upload|put|attach|import)\b.*\b(url|link|article|file|page|pdf|doc|document|https?://\S+)\b"
