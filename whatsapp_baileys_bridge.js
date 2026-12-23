@@ -10,7 +10,10 @@ const PRIMARY_JID = process.env.WA_PRIMARY_JID || '14164022641@s.whatsapp.net';
 // Personal number may arrive as phone JID or LID (157475059847180@lid).
 const ALLOWED_JIDS = new Set([PRIMARY_JID, '157475059847180@lid',
   ...(process.env.WA_ALLOWED_JIDS || '').split(',').map((s) => s.trim()).filter(Boolean)]);
-const MEDIA_TTL_MS = 5 * 1000; // auto-describe captionless photo/video after 5s
+const MEDIA_TTL_MS = 10 * 1000; // auto-describe captionless photo/video after 10s
+const PROMPT_TTL_MS = 12 * 1000; // hold visual-reference prompts 12s waiting for media
+const VISUAL_REF_RE = /\b(from (the|this) (photo|image)|in the following (photo|image)|in the (photo|image))\b/i;
+const pendingPrompts = new Map();
 const DEFAULT_MEDIA_PROMPT = 'Describe what is shown in this image or video concisely and highlight anything important or actionable';
 const mediaCache = new Map(); // sender jid -> { field, buf, mime, name, ts }
 
@@ -128,7 +131,18 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         console.log(`saved ${field}: ${file}`);
       }
 
-      // Photo/video without caption: cache it, wait 5s for a follow-up question.
+      // Photo/video without caption: if a visual-reference prompt is pending, pair them now.
+      if (media && media.field !== 'audio' && !text) {
+        const pending = pendingPrompts.get(jid);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingPrompts.delete(jid);
+          console.log(`pairing pending prompt with ${media.field} for ${jid}`);
+          await route(jid, pending.text, media, pending.audio, msg);
+          return;
+        }
+      }
+      // Photo/video without caption: cache it, wait 10s for a follow-up question.
       if (media && media.field !== 'audio' && !text) {
         const prev = mediaCache.get(jid);
         if (prev?.timer) clearTimeout(prev.timer);
@@ -149,6 +163,27 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
       if (cached?.timer) clearTimeout(cached.timer);
       mediaCache.delete(jid);
       const visual = (media && media.field !== 'audio') ? media : (cached || null);
+      const audioMedia = media && media.field === 'audio' ? media : null;
+      // Prompt references a photo/image but none attached yet: hold it 12s for incoming media.
+      // Voice notes are transcribed by the router, so a voice note's text is checked when present.
+      if (!visual && text && VISUAL_REF_RE.test(text)) {
+        const prev = pendingPrompts.get(jid);
+        if (prev) {
+          clearTimeout(prev.timer);
+          pendingPrompts.delete(jid);
+          route(jid, prev.text, null, prev.audio, prev.msg).catch((e) => console.error('flush error:', e.message));
+        }
+        const entry = { text, audio: audioMedia, msg };
+        entry.timer = setTimeout(() => {
+          if (pendingPrompts.get(jid) !== entry) return;
+          pendingPrompts.delete(jid);
+          console.log(`no media for ${jid} in ${PROMPT_TTL_MS / 1000}s; flushing text-only prompt`);
+          route(jid, entry.text, null, entry.audio, entry.msg).catch((e) => console.error('flush error:', e.message));
+        }, PROMPT_TTL_MS);
+        pendingPrompts.set(jid, entry);
+        console.log(`holding visual-reference prompt for ${jid} (${PROMPT_TTL_MS / 1000}s)`);
+        return;
+      }
       await route(jid, text, visual, media && media.field === 'audio' ? media : null, msg);
     }
 
