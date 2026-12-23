@@ -217,11 +217,12 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         `${[visual?.field, audio ? 'audio' : null].filter(Boolean).join('+')}`);
       await sock.sendPresenceUpdate('composing', jid).catch(() => {});
 
-      let reply;
+      let reply, imagePath;
       try {
         const res = await fetch(ROUTER_URL, { method: 'POST', body: form, signal: AbortSignal.timeout(960000) });
         const body = await res.json().catch(() => ({}));
-        reply = res.ok ? (body.tts_reply || '').trim() : `router error ${res.status}`;
+        reply = res.ok ? (body.tts_reply || body.reply || '').trim() : `router error ${res.status}`;
+        imagePath = res.ok ? body.image_path : undefined;
       } catch (e) { reply = `router unreachable: ${e.message}`; }
       await sock.sendPresenceUpdate('paused', jid).catch(() => {});
       if (!reply) return;
@@ -231,6 +232,13 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         const sent = await sock.sendMessage(jid, { text: chunks[i] });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         console.log(`<- reply ${i + 1}/${chunks.length}: ${chunks[i]}`);
+      }
+      if (imagePath && fs.existsSync(imagePath)) {
+        try {
+          const sentImg = await sock.sendMessage(jid, { image: fs.readFileSync(imagePath) });
+          if (sentImg?.key?.id) sentIds.add(sentImg.key.id);
+          console.log(`<- image: ${imagePath}`);
+        } catch (e) { console.log(`image send failed: ${e.message}`); }
       }
     }
   }

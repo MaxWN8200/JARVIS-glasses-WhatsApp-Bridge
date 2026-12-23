@@ -61,7 +61,12 @@ COMPUTER_INSTRUCTION = ("Never open a browser. Whenever the user asks to save or
                         "Only if Fusion MCP still does not respond after the 60-second auto-launch wait: generate the parametric B-Rep model "
                         "headlessly with build123d (never raw triangle math), validate that the exported mesh is "
                         "manifold/watertight with trimesh, and export both ./TestCAD/<part_name>/<part_name>.step and "
-                        "./TestCAD/<part_name>/<part_name>.stl. Create the folder if needed. Finish by concisely "
+                        "./TestCAD/<part_name>/<part_name>.stl, then render a clear isometric preview PNG of the STL mesh "
+                        "headlessly (trimesh + matplotlib with the Agg backend, shaded faces, equal axes, white "
+                        "background, no clutter) to ./TestCAD/<part_name>/<part_name>.png. In the Fusion path, always "
+                        "capture the viewport with the MCP capture_viewport tool (fit view, isometric, clean) and save "
+                        "it to ./TestCAD/<part_name>/<part_name>.png. Every CAD create or update MUST write or overwrite "
+                        "this PNG. Create the folder if needed. Finish by concisely "
                         "confirming the saved file paths, which path was used (Fusion MCP with its port, or build123d), "
                         "whether it was saved to the VibeCAD cloud project, and the key dimensions.")
 
@@ -595,7 +600,21 @@ async def webhook(transcript: Optional[str] = Form(None),
         media.append((p, _guess_mime(p, video.content_type, "video/mp4")))
     print(f"[visionclaw/webhook] audio={audio is not None} media={len(media)} text={text[:80]!r}", flush=True)
 
-    return route_request(text, media)
+    started = time.time()
+    result = route_request(text, media)
+    png = _recent_cad_png(started)
+    if png and isinstance(result, dict):
+        result["image_path"] = png
+    return result
+
+
+def _recent_cad_png(started: float, window: float = 120.0) -> Optional[str]:
+    cutoff = min(started, time.time() - window)
+    pngs = [Path(f) for f in glob.glob("./TestCAD/**/*.png", recursive=True)]
+    pngs = [f for f in pngs if f.stat().st_mtime >= cutoff]
+    if not pngs:
+        return None
+    return str(max(pngs, key=lambda f: f.stat().st_mtime).resolve())
 
 
 @app.post("/transcribe")
