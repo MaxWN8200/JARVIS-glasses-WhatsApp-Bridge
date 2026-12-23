@@ -11,8 +11,13 @@ const PRIMARY_JID = process.env.WA_PRIMARY_JID || '14164022641@s.whatsapp.net';
 const ALLOWED_JIDS = new Set([PRIMARY_JID, '157475059847180@lid',
   ...(process.env.WA_ALLOWED_JIDS || '').split(',').map((s) => s.trim()).filter(Boolean)]);
 const MEDIA_TTL_MS = 10 * 1000; // auto-describe captionless photo/video after 10s
-const PROMPT_TTL_MS = 12 * 1000; // hold visual-reference prompts 12s waiting for media
-const VISUAL_REF_RE = /\b(from (the|this) (photo|image)|in the following (photo|image)|in the (photo|image))\b/i;
+const PROMPT_TTL_MS = 60000; // wait up to 60s for media after explicit visual-reference phrase
+const TRANSCRIBE_URL = process.env.VISIONCLAW_TRANSCRIBE_URL || new URL('/transcribe', ROUTER_URL).href;
+const VISUAL_REF_PHRASES = ['from the photo', 'from the image', 'in the following photo', 'in the following image',
+  'the following photo', 'the following image', 'from this photo', 'from this image', 'in this photo', 'in this image',
+  'in the photo', 'in the image', 'attached photo', 'attached image'];
+const normalizeText = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+const hasVisualRef = (t) => { const n = ` ${normalizeText(t)} `; return VISUAL_REF_PHRASES.some((p) => n.includes(` ${p} `)); };
 const pendingPrompts = new Map();
 const DEFAULT_MEDIA_PROMPT = 'Describe what is shown in this image or video concisely and highlight anything important or actionable';
 const mediaCache = new Map(); // sender jid -> { field, buf, mime, name, ts }
@@ -112,7 +117,7 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
       if (!m) return;
       m = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m;
 
-      const text = (m.conversation || m.extendedTextMessage?.text ||
+      let text = (m.conversation || m.extendedTextMessage?.text ||
                     m.imageMessage?.caption || m.videoMessage?.caption || '').trim();
 
       let field = null, ext = null, mime = null;
@@ -163,10 +168,25 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
       if (cached?.timer) clearTimeout(cached.timer);
       mediaCache.delete(jid);
       const visual = (media && media.field !== 'audio') ? media : (cached || null);
-      const audioMedia = media && media.field === 'audio' ? media : null;
-      // Hold 12s for incoming media when: a text prompt references a photo/image, or a voice
-      // note arrives with no cached media (its words are only known after Python transcription).
-      if (!visual && ((text && VISUAL_REF_RE.test(text)) || audioMedia)) {
+      let audioMedia = media && media.field === 'audio' ? media : null;
+      // Standalone voice note: transcribe immediately so it dispatches as text with zero delay.
+      if (audioMedia) {
+        try {
+          const tf = new FormData();
+          tf.append('audio', new Blob([audioMedia.buf], { type: audioMedia.mime }), audioMedia.name);
+          const tr = await fetch(TRANSCRIBE_URL, { method: 'POST', body: tf, signal: AbortSignal.timeout(120000) });
+          const tb = await tr.json().catch(() => ({}));
+          const spoken = tr.ok ? (tb.text || '').trim() : '';
+          console.log(`transcribe response (${tr.status}): ${JSON.stringify(spoken)} | normalized: ${JSON.stringify(normalizeText(spoken))}`);
+          if (spoken) {
+            console.log(`transcribed voice note: ${JSON.stringify(spoken.slice(0, 80))}`);
+            text = [text, spoken].filter(Boolean).join(' ');
+            audioMedia = null; media = null;
+          }
+        } catch (e) { console.error('transcribe error:', e.message); }
+      }
+      // Hold 60s for incoming media ONLY when text/transcribed voice explicitly references a photo/image.
+      if (!visual && text && hasVisualRef(text)) {
         const prev = pendingPrompts.get(jid);
         if (prev) {
           clearTimeout(prev.timer);
@@ -181,7 +201,7 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
           route(jid, entry.text, null, entry.audio, entry.msg).catch((e) => console.error('flush error:', e.message));
         }, PROMPT_TTL_MS);
         pendingPrompts.set(jid, entry);
-        console.log(`holding ${audioMedia ? 'voice-note' : 'visual-reference'} prompt for ${jid} (${PROMPT_TTL_MS / 1000}s)`);
+        console.log(`holding visual-reference prompt for ${jid} (${PROMPT_TTL_MS / 1000}s)`);
         return;
       }
       await route(jid, text, visual, media && media.field === 'audio' ? media : null, msg);

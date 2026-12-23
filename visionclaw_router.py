@@ -596,6 +596,13 @@ async def webhook(transcript: Optional[str] = Form(None),
     return route_request(text, media)
 
 
+@app.post("/transcribe")
+async def transcribe_endpoint(audio: UploadFile = File(...)):
+    path = await _save(audio, ".ogg")
+    text = (await asyncio.to_thread(transcribe, str(path))).strip()
+    return {"text": text}
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     return await _handle_openclaw_post(request)
