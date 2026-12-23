@@ -577,8 +577,10 @@ async def webhook(transcript: Optional[str] = Form(None),
                   image: Optional[UploadFile] = File(None),
                   video: Optional[UploadFile] = File(None)):
     text = (transcript or "").strip()
-    if not text and audio is not None:
-        text = transcribe(str(await _save(audio, ".wav")))
+    # Audio may arrive together with image/video (bridge pairs a held voice note with media).
+    if audio is not None:
+        spoken = (await asyncio.to_thread(transcribe, str(await _save(audio, ".ogg")))).strip()
+        text = f"{text} {spoken}".strip() if text else spoken
     if not text:
         raise HTTPException(400, "Provide a transcript or audio file")
 
@@ -589,6 +591,7 @@ async def webhook(transcript: Optional[str] = Form(None),
     if video is not None:
         p = await _save(video, ".mp4")
         media.append((p, _guess_mime(p, video.content_type, "video/mp4")))
+    print(f"[visionclaw/webhook] audio={audio is not None} media={len(media)} text={text[:80]!r}", flush=True)
 
     return route_request(text, media)
 

@@ -131,14 +131,14 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         console.log(`saved ${field}: ${file}`);
       }
 
-      // Photo/video without caption: if a visual-reference prompt is pending, pair them now.
-      if (media && media.field !== 'audio' && !text) {
+      // Photo/video (captioned or not): if a voice-note/visual-reference prompt is pending, pair them now.
+      if (media && media.field !== 'audio') {
         const pending = pendingPrompts.get(jid);
         if (pending) {
           clearTimeout(pending.timer);
           pendingPrompts.delete(jid);
           console.log(`pairing pending prompt with ${media.field} for ${jid}`);
-          await route(jid, pending.text, media, pending.audio, msg);
+          await route(jid, [pending.text, text].filter(Boolean).join(' ') || null, media, pending.audio, msg);
           return;
         }
       }
@@ -164,9 +164,9 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
       mediaCache.delete(jid);
       const visual = (media && media.field !== 'audio') ? media : (cached || null);
       const audioMedia = media && media.field === 'audio' ? media : null;
-      // Prompt references a photo/image but none attached yet: hold it 12s for incoming media.
-      // Voice notes are transcribed by the router, so a voice note's text is checked when present.
-      if (!visual && text && VISUAL_REF_RE.test(text)) {
+      // Hold 12s for incoming media when: a text prompt references a photo/image, or a voice
+      // note arrives with no cached media (its words are only known after Python transcription).
+      if (!visual && ((text && VISUAL_REF_RE.test(text)) || audioMedia)) {
         const prev = pendingPrompts.get(jid);
         if (prev) {
           clearTimeout(prev.timer);
@@ -177,11 +177,11 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         entry.timer = setTimeout(() => {
           if (pendingPrompts.get(jid) !== entry) return;
           pendingPrompts.delete(jid);
-          console.log(`no media for ${jid} in ${PROMPT_TTL_MS / 1000}s; flushing text-only prompt`);
+          console.log(`no media for ${jid} in ${PROMPT_TTL_MS / 1000}s; flushing ${entry.audio ? 'audio' : 'text'}-only prompt`);
           route(jid, entry.text, null, entry.audio, entry.msg).catch((e) => console.error('flush error:', e.message));
         }, PROMPT_TTL_MS);
         pendingPrompts.set(jid, entry);
-        console.log(`holding visual-reference prompt for ${jid} (${PROMPT_TTL_MS / 1000}s)`);
+        console.log(`holding ${audioMedia ? 'voice-note' : 'visual-reference'} prompt for ${jid} (${PROMPT_TTL_MS / 1000}s)`);
         return;
       }
       await route(jid, text, visual, media && media.field === 'audio' ? media : null, msg);
