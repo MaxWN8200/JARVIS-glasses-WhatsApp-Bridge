@@ -26,11 +26,33 @@ const CHUNK_MAX = 110;
 const CHUNK_DELAY_MS = 2500;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Sentence split: only on . ! ? followed by whitespace or end-of-string; never inside
+// decimals (60.0, M2.5) or file paths / extensions (part.step, /TestCAD/x.stl).
+function splitSentences(text) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!'.!?'.includes(text[i])) continue;
+    let j = i;
+    while (j + 1 < text.length && '.!?'.includes(text[j + 1])) j++;
+    while (j + 1 < text.length && `"')]`.includes(text[j + 1])) j++;
+    const next = text[j + 1];
+    if (next !== undefined && !/\s/.test(next)) { i = j; continue; } // e.g. 60.0, .step, part.stl
+    const seg = text.slice(start, j + 1).trim();
+    if (seg) out.push(seg);
+    start = j + 1;
+    i = j;
+  }
+  const rest = text.slice(start).trim();
+  if (rest) out.push(rest);
+  return out.length ? out : [text];
+}
+
 // Split text into one message per sentence; sentences longer than max are split at word boundaries (then hard cuts).
 function splitReply(text, max = CHUNK_MAX) {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (!clean) return [];
-  const sentences = clean.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g)?.map((s) => s.trim()).filter(Boolean) || [clean];
+  const sentences = splitSentences(clean);
   const pieces = [];
   for (const s of sentences) {
     if (s.length <= max) { pieces.push(s); continue; }
