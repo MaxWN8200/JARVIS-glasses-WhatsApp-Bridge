@@ -273,7 +273,27 @@ def run_gemini(question: str, media: list[tuple[Path, str]],
 
 
 # ---------------- routing helpers ----------------
-LAST_SESSION: Optional[dict] = None
+LAST_SESSION_FILE = Path("/tmp/visionclaw_last_session.json")
+
+
+def _load_last_session() -> Optional[dict]:
+    try:
+        data = json.loads(LAST_SESSION_FILE.read_text())
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_last_session(sess: dict) -> None:
+    try:
+        tmp = LAST_SESSION_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(sess))
+        os.replace(tmp, LAST_SESSION_FILE)
+    except OSError as exc:
+        print(f"[visionclaw] could not persist last session ({exc!r})", flush=True)
+
+
+LAST_SESSION: Optional[dict] = _load_last_session()
 FOLLOWUP_RE = re.compile(r"^\s*(continue|resume|next|follow[\s-]?up|also)\b[\s,.:;!?-]*", re.I)
 MAX_GEMINI_HISTORY = 10
 
@@ -304,6 +324,7 @@ def _record(tier: str, prompt: str, reply: str, session_id: Optional[str] = None
     hist.append({"user": prompt, "assistant": reply})
     LAST_SESSION = {"tier": tier, "session_id": session_id, "history": hist[-MAX_GEMINI_HISTORY:],
                     "last_prompt": prompt, "last_reply": reply}
+    _save_last_session(LAST_SESSION)
 
 
 def route_request(text: str, media: list[tuple[Path, str]]) -> dict:
