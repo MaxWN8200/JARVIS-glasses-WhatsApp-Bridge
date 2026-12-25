@@ -163,7 +163,50 @@ def _guess_mime(path: Path, content_type: Optional[str], default: str) -> str:
     return guessed or default
 
 
-def run_computer(prompt: str, media: list[Path]) -> str:
+SESSION_URL_RE = re.compile(r"/computer/tasks/([0-9a-fA-F-]{36})")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _extract_session_id(events: Path, output: str) -> Optional[str]:
+    """Find the Computer session id in the events JSONL, falling back to a session URL in output."""
+    def walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in ("session_id", "sessionId", "thread_id", "task_id", "session") and isinstance(v, str) \
+                        and (UUID_RE.match(v) or SESSION_URL_RE.search(v)):
+                    m = SESSION_URL_RE.search(v)
+                    return m.group(1) if m else v
+                found = walk(v)
+                if found:
+                    return found
+        elif isinstance(obj, list):
+            for v in obj:
+                found = walk(v)
+                if found:
+                    return found
+        elif isinstance(obj, str):
+            m = SESSION_URL_RE.search(obj)
+            if m:
+                return m.group(1)
+        return None
+    try:
+        for line in events.read_text(errors="ignore").splitlines():
+            try:
+                found = walk(json.loads(line))
+            except Exception:
+                m = SESSION_URL_RE.search(line)
+                found = m.group(1) if m else None
+            if found:
+                return found
+    except OSError:
+        pass
+    m = SESSION_URL_RE.search(output or "")
+    return m.group(1) if m else None
+
+
+def run_computer(prompt: str, media: list[Path], resume_id: Optional[str] = None) -> str:
+    """Run Perplexity Computer; sets _last_computer_session_id as a side effect."""
+    global _last_computer_session_id
     exe = _which("perplexity")
     if not exe:
         raise HTTPException(500, "perplexity CLI not found")
@@ -174,23 +217,32 @@ def run_computer(prompt: str, media: list[Path]) -> str:
     events = MEDIA_DIR / f"events_{uuid.uuid4().hex}.jsonl"
     cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", "here",
            "--timeout", "15m", "--events-file", str(events), prompt]
+    if resume_id:
+        cmd[3:3] = ["--resume", resume_id]
     for m in media:
         cmd[3:3] = ["--attach", str(m)]
     r = subprocess.run(cmd, cwd=AGENT_WORKDIR, capture_output=True, text=True,
                        timeout=960, stdin=subprocess.DEVNULL)
     out = (r.stdout or r.stderr).strip()
+    _last_computer_session_id = _extract_session_id(events, f"{r.stdout}\n{r.stderr}") or resume_id
     events.unlink(missing_ok=True)
     return clean_tts(out) or f"Agent finished with exit code {r.returncode}."
 
 
-def run_gemini(question: str, media: list[tuple[Path, str]]) -> str:
+_last_computer_session_id: Optional[str] = None
+
+
+def run_gemini(question: str, media: list[tuple[Path, str]],
+               history: Optional[list[dict]] = None) -> str:
     from google.genai import types
     client = _get_genai_client()
-    contents = [
-        types.Part.from_bytes(data=path.read_bytes(), mime_type=mime)
-        for path, mime in media
-    ]
-    contents.append(question)
+    parts = [types.Part.from_bytes(data=path.read_bytes(), mime_type=mime) for path, mime in media]
+    parts.append(types.Part.from_text(text=question))
+    contents = []
+    for turn in history or []:
+        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=turn["user"])]))
+        contents.append(types.Content(role="model", parts=[types.Part.from_text(text=turn["assistant"])]))
+    contents.append(types.Content(role="user", parts=parts))
     use_search = os.environ.get("VISIONCLAW_GEMINI_SEARCH", "1") != "0"
     cfg_kwargs = {"system_instruction": TTS_INSTRUCTION}
     if use_search:
@@ -218,7 +270,64 @@ def run_gemini(question: str, media: list[tuple[Path, str]]) -> str:
 
 
 # ---------------- routing helpers ----------------
+LAST_SESSION: Optional[dict] = None
+FOLLOWUP_RE = re.compile(r"^\s*(continue|resume|next|follow[\s-]?up|also)\b[\s,.:;!?-]*", re.I)
+MAX_GEMINI_HISTORY = 10
+
+
+def _is_relevant(prev: dict, followup: str) -> bool:
+    """Fast Gemini check: is the follow-up topically related to the previous turn?"""
+    try:
+        from google.genai import types
+        client = _get_genai_client()
+        q = ("Previous request: " + prev.get("last_prompt", "")[:1500] +
+             "\nPrevious reply: " + prev.get("last_reply", "")[:1500] +
+             "\nNew follow-up: " + followup[:1000] +
+             "\nIs the new follow-up a continuation of, or topically related to, the previous exchange? "
+             "Answer only YES or NO.")
+        resp = client.models.generate_content(
+            model=GEMINI_MODEL, contents=q,
+            config=types.GenerateContentConfig(temperature=0, max_output_tokens=5))
+        return (getattr(resp, "text", "") or "").strip().upper().startswith("Y")
+    except Exception as exc:
+        print(f"[visionclaw] relevance check failed ({exc!r}); treating as fresh", flush=True)
+        return False
+
+
+def _record(tier: str, prompt: str, reply: str, session_id: Optional[str] = None,
+            history: Optional[list[dict]] = None) -> None:
+    global LAST_SESSION
+    hist = list(history or [])
+    hist.append({"user": prompt, "assistant": reply})
+    LAST_SESSION = {"tier": tier, "session_id": session_id, "history": hist[-MAX_GEMINI_HISTORY:],
+                    "last_prompt": prompt, "last_reply": reply}
+
+
 def route_request(text: str, media: list[tuple[Path, str]]) -> dict:
+    m = FOLLOWUP_RE.match(text)
+    if m:
+        followup = text[m.end():].strip() or text
+        prev = LAST_SESSION
+        if prev and _is_relevant(prev, followup):
+            if prev["tier"] == "computer" and prev.get("session_id"):
+                reply = run_computer(followup, [p for p, _ in media], resume_id=prev["session_id"])
+                _record("computer", followup, reply, _last_computer_session_id or prev["session_id"],
+                        prev.get("history"))
+                return {"route_used": "computer_cli_resume", "transcript": text, "tts_reply": reply,
+                        "session_id": LAST_SESSION["session_id"]}
+            if prev["tier"] == "gemini":
+                reply = run_gemini(followup, media, history=prev.get("history"))
+                _record("gemini", followup, reply, history=prev.get("history"))
+                return {"route_used": "gemini_continue", "transcript": text, "tts_reply": reply}
+    result = _route_fresh(text, media)
+    if result["route_used"] == "computer_cli":
+        _record("computer", text, result["tts_reply"], _last_computer_session_id)
+    else:
+        _record("gemini", text, result["tts_reply"])
+    return result
+
+
+def _route_fresh(text: str, media: list[tuple[Path, str]]) -> dict:
     if WAKE_RE.search(text):
         return {"route_used": "computer_cli", "transcript": text,
                 "tts_reply": run_computer(text, [p for p, _ in media])}
