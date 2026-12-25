@@ -215,10 +215,13 @@ def run_computer(prompt: str, media: list[Path], resume_id: Optional[str] = None
     if media:
         prompt += "\n\nAttached media saved at: " + ", ".join(map(str, media))
     events = MEDIA_DIR / f"events_{uuid.uuid4().hex}.jsonl"
-    cmd = [exe, "computer", "exec", "--on-interaction", "deny", "--device", "here",
+    cmd = [exe, "computer", "exec", "--on-interaction", "deny",
            "--timeout", "15m", "--events-file", str(events), prompt]
     if resume_id:
+        # --resume inherits the session's device; CLI rejects it with --device
         cmd[3:3] = ["--resume", resume_id]
+    else:
+        cmd[3:3] = ["--device", "here"]
     for m in media:
         cmd[3:3] = ["--attach", str(m)]
     r = subprocess.run(cmd, cwd=AGENT_WORKDIR, capture_output=True, text=True,
