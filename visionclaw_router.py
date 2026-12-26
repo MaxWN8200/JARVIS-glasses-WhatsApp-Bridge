@@ -281,13 +281,77 @@ GEMINI_AGENT_TIMEOUT = float(os.environ.get("VISIONCLAW_GEMINI_AGENT_TIMEOUT", "
 _last_gemini_interaction_id: Optional[str] = None
 
 
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
+def _content_texts(content: Any) -> list:
+    """Text strings from a list of content blocks (TextContent: type == 'text')."""
+    texts = []
+    for item in (content or []) if isinstance(content, list) else []:
+        if _get(item, "type") in ("text", None):
+            t = _get(item, "text")
+            if isinstance(t, str) and t.strip():
+                texts.append(t)
+    return texts
+
+
 def _interaction_text(inter: Any) -> str:
-    parts = []
-    for out in (getattr(inter, "outputs", None) or []):
-        t = getattr(out, "text", None) if not isinstance(out, dict) else out.get("text")
-        if t:
-            parts.append(t)
-    return "\n".join(parts).strip()
+    """Final assistant text from a completed Interaction.
+
+    The installed SDK stores results in inter.steps (ModelOutputStep.content -> TextContent)
+    and derives inter.output_text; legacy responses used inter.outputs.
+    """
+    t = _get(inter, "output_text")
+    if isinstance(t, str) and t.strip():
+        return t.strip()
+    # Steps: walk backwards to the last model_output step(s) that carry text.
+    for step in reversed(_get(inter, "steps") or []):
+        stype = _get(step, "type")
+        if stype == "user_input":
+            break
+        if stype == "model_output":
+            texts = _content_texts(_get(step, "content"))
+            if texts:
+                return "\n".join(texts).strip()
+    # Legacy outputs: either content blocks directly or wrappers with .content.
+    outputs = _get(inter, "outputs") or []
+    for out in reversed(outputs):
+        texts = _content_texts([out]) or _content_texts(_get(out, "content"))
+        if texts:
+            return "\n".join(texts).strip()
+    return ""
+
+
+def _interaction_debug(inter: Any) -> str:
+    """Compact summary of an interaction's fields for diagnosing empty replies."""
+    try:
+        steps = _get(inter, "steps") or []
+        step_desc = []
+        for st in steps:
+            c = _get(st, "content")
+            kinds = [str(_get(i, "type")) for i in c] if isinstance(c, list) else []
+            step_desc.append(f"{_get(st, 'type')}[{','.join(kinds)}]")
+        outs = _get(inter, "outputs") or []
+        return (f"id={_get(inter, 'id')} status={_get(inter, 'status')} "
+                f"output_text={(_get(inter, 'output_text') or '')[:80]!r} "
+                f"steps({len(steps)})={step_desc} outputs={len(outs)} "
+                f"errors={_get(inter, 'errors')} usage={_get(inter, 'usage')}")[:2000]
+    except Exception as exc:  # never let diagnostics break the reply
+        return f"<debug failed: {exc!r}>"
+
+
+GEMINI_HISTORY_FILE = Path(__file__).resolve().parent / "gemini_agent_history.md"
+
+
+def _log_gemini_history(interaction_id: Any, status: Any, prompt: str, response: str) -> None:
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+        with GEMINI_HISTORY_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"## {ts}\n\n- interaction_id: `{interaction_id}`\n- status: `{status}`\n\n"
+                    f"### Prompt\n\n{prompt}\n\n### Response\n\n{response}\n\n---\n\n")
+    except OSError as exc:
+        print(f"[gemini-agent] could not write history ({exc!r})", flush=True)
 
 
 def run_gemini_agent(prompt: str, media: list, previous_interaction_id: Optional[str] = None,
@@ -316,18 +380,36 @@ def run_gemini_agent(prompt: str, media: list, previous_interaction_id: Optional
         env_id = os.environ.get("VISIONCLAW_GEMINI_ENV_ID")
         kwargs["environment"] = env_id or {"type": "remote", "mode": "on_demand"}
         kwargs["agent_config"] = {"type": "antigravity"}
+    t0 = time.time()
     inter = client.interactions.create(**kwargs)
-    deadline = time.time() + GEMINI_AGENT_TIMEOUT
+    print(f"[gemini-agent] created id={inter.id} agent={agent} status={inter.status}", flush=True)
+    deadline = t0 + GEMINI_AGENT_TIMEOUT
     while getattr(inter, "status", "completed") in ("in_progress", "queued", "pending", "running"):
         if time.time() > deadline:
             _last_gemini_interaction_id = inter.id
-            return "The Gemini agent is still working; say continue later to check back."
+            print(f"[gemini-agent] timeout id={inter.id} after {time.time() - t0:.0f}s", flush=True)
+            msg = "The Gemini agent is still working; say continue later to check back."
+            _log_gemini_history(inter.id, f"timeout ({inter.status})", prompt, msg)
+            return msg
         time.sleep(5)
         inter = client.interactions.get(inter.id)
+        print(f"[gemini-agent] poll id={inter.id} status={inter.status} "
+              f"steps={len(getattr(inter, 'steps', None) or [])} t={time.time() - t0:.0f}s", flush=True)
     _last_gemini_interaction_id = inter.id
-    if getattr(inter, "status", "completed") not in ("completed", None):
-        return f"The Gemini agent ended with status {inter.status}."
-    return clean_tts(_interaction_text(inter)) or "The Gemini agent returned no text."
+    status = getattr(inter, "status", "completed")
+    print(f"[gemini-agent] finished id={inter.id} status={status} t={time.time() - t0:.0f}s", flush=True)
+    if status not in ("completed", None):
+        msg = f"The Gemini agent ended with status {status}."
+        print(f"[gemini-agent] debug: {_interaction_debug(inter)}", flush=True)
+        _log_gemini_history(inter.id, status, prompt, msg)
+        return msg
+    text = _interaction_text(inter)
+    if not text:
+        print(f"[gemini-agent] empty text; debug: {_interaction_debug(inter)}", flush=True)
+    reply = clean_tts(text) if text else ""
+    reply = reply or "The Gemini agent returned no text."
+    _log_gemini_history(inter.id, status, prompt, text or reply)
+    return reply
 
 
 LAST_SESSION_FILE = Path("/tmp/visionclaw_last_session.json")
