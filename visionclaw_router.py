@@ -273,6 +273,57 @@ def run_gemini(question: str, media: list[tuple[Path, str]],
 
 
 # ---------------- routing helpers ----------------
+GEMINI_AGENT_RE = re.compile(r"\b(gemini\s+agent|google\s+agent|deep\s+research)\b", re.I)
+DEEP_RESEARCH_RE = re.compile(r"\bdeep\s+research\b", re.I)
+GEMINI_AGENT_NAME = os.environ.get("VISIONCLAW_GEMINI_AGENT", "antigravity-preview-05-2026")
+GEMINI_RESEARCH_AGENT = os.environ.get("VISIONCLAW_GEMINI_RESEARCH_AGENT", "deep-research-preview-04-2026")
+GEMINI_AGENT_TIMEOUT = float(os.environ.get("VISIONCLAW_GEMINI_AGENT_TIMEOUT", "1800"))
+_last_gemini_interaction_id: Optional[str] = None
+
+
+def _interaction_text(inter: Any) -> str:
+    parts = []
+    for out in (getattr(inter, "outputs", None) or []):
+        t = getattr(out, "text", None) if not isinstance(out, dict) else out.get("text")
+        if t:
+            parts.append(t)
+    return "\n".join(parts).strip()
+
+
+def run_gemini_agent(prompt: str, media: list, previous_interaction_id: Optional[str] = None,
+                     deep_research: Optional[bool] = None) -> str:
+    """Run a Gemini Managed Agent via the Interactions API; sets _last_gemini_interaction_id."""
+    global _last_gemini_interaction_id
+    client = _get_genai_client()
+    if deep_research is None:
+        deep_research = bool(DEEP_RESEARCH_RE.search(prompt))
+    agent = GEMINI_RESEARCH_AGENT if deep_research else GEMINI_AGENT_NAME
+    content: list[dict] = [{"type": "text", "text": f"{prompt}\n\n{TTS_INSTRUCTION}"}]
+    for item in media or []:
+        path, mime = item if isinstance(item, tuple) else (item, None)
+        path = Path(path)
+        mime = mime or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        kind = mime.split("/")[0]
+        if kind in ("image", "audio", "video"):
+            content.append({"type": kind, "mime_type": mime,
+                            "data": base64.b64encode(path.read_bytes()).decode()})
+    kwargs: dict = {"agent": agent, "input": content, "background": True}
+    if previous_interaction_id:
+        kwargs["previous_interaction_id"] = previous_interaction_id
+    inter = client.interactions.create(**kwargs)
+    deadline = time.time() + GEMINI_AGENT_TIMEOUT
+    while getattr(inter, "status", "completed") in ("in_progress", "queued", "pending", "running"):
+        if time.time() > deadline:
+            _last_gemini_interaction_id = inter.id
+            return "The Gemini agent is still working; say continue later to check back."
+        time.sleep(5)
+        inter = client.interactions.get(inter.id)
+    _last_gemini_interaction_id = inter.id
+    if getattr(inter, "status", "completed") not in ("completed", None):
+        return f"The Gemini agent ended with status {inter.status}."
+    return clean_tts(_interaction_text(inter)) or "The Gemini agent returned no text."
+
+
 LAST_SESSION_FILE = Path("/tmp/visionclaw_last_session.json")
 
 
@@ -318,12 +369,15 @@ def _is_relevant(prev: dict, followup: str) -> bool:
 
 
 def _record(tier: str, prompt: str, reply: str, session_id: Optional[str] = None,
-            history: Optional[list[dict]] = None) -> None:
+            history: Optional[list[dict]] = None, interaction_id: Optional[str] = None,
+            deep_research: bool = False) -> None:
     global LAST_SESSION
     hist = list(history or [])
     hist.append({"user": prompt, "assistant": reply})
     LAST_SESSION = {"tier": tier, "session_id": session_id, "history": hist[-MAX_GEMINI_HISTORY:],
                     "last_prompt": prompt, "last_reply": reply}
+    if tier == "gemini_agent":
+        LAST_SESSION.update(interaction_id=interaction_id, deep_research=deep_research)
     _save_last_session(LAST_SESSION)
 
 
@@ -332,6 +386,14 @@ def route_request(text: str, media: list[tuple[Path, str]]) -> dict:
     if m:
         followup = text[m.end():].strip() or text
         prev = LAST_SESSION
+        if prev and prev.get("tier") == "gemini_agent" and prev.get("interaction_id"):
+            dr = bool(prev.get("deep_research"))
+            reply = run_gemini_agent(followup, media, previous_interaction_id=prev["interaction_id"],
+                                     deep_research=dr)
+            _record("gemini_agent", followup, reply, history=prev.get("history"),
+                    interaction_id=_last_gemini_interaction_id, deep_research=dr)
+            return {"route_used": "gemini_agent_resume", "transcript": text, "tts_reply": reply,
+                    "interaction_id": _last_gemini_interaction_id}
         if prev and _is_relevant(prev, followup):
             if prev["tier"] == "computer" and prev.get("session_id"):
                 reply = run_computer(followup, [p for p, _ in media], resume_id=prev["session_id"])
@@ -344,7 +406,11 @@ def route_request(text: str, media: list[tuple[Path, str]]) -> dict:
                 _record("gemini", followup, reply, history=prev.get("history"))
                 return {"route_used": "gemini_continue", "transcript": text, "tts_reply": reply}
     result = _route_fresh(text, media)
-    if result["route_used"] == "computer_cli":
+    if result["route_used"] == "gemini_agent":
+        _record("gemini_agent", text, result["tts_reply"], interaction_id=_last_gemini_interaction_id,
+                deep_research=bool(DEEP_RESEARCH_RE.search(text)))
+        result["interaction_id"] = _last_gemini_interaction_id
+    elif result["route_used"] == "computer_cli":
         _record("computer", text, result["tts_reply"], _last_computer_session_id)
     else:
         _record("gemini", text, result["tts_reply"])
@@ -352,6 +418,9 @@ def route_request(text: str, media: list[tuple[Path, str]]) -> dict:
 
 
 def _route_fresh(text: str, media: list[tuple[Path, str]]) -> dict:
+    if GEMINI_AGENT_RE.search(text):
+        return {"route_used": "gemini_agent", "transcript": text,
+                "tts_reply": run_gemini_agent(text, media)}
     if WAKE_RE.search(text):
         return {"route_used": "computer_cli", "transcript": text,
                 "tts_reply": run_computer(text, [p for p, _ in media])}
