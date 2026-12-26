@@ -1,6 +1,37 @@
 // WhatsApp Linked Device bridge (Baileys) -> VisionClaw router, for a dedicated secondary account; only the primary number can trigger it.
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
+
+// POST FormData via http.request (avoids undici's 300s headersTimeout in global fetch).
+const LONG_TIMEOUT_MS = 1_200_000; // 20 minutes
+async function postForm(url, form, timeoutMs = LONG_TIMEOUT_MS) {
+  const encoded = new Response(form);
+  const ctype = encoded.headers.get('content-type');
+  const buf = Buffer.from(await encoded.arrayBuffer());
+  const u = new URL(url);
+  const lib = u.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = lib.request(u, {
+      method: 'POST',
+      headers: { 'content-type': ctype, 'content-length': buf.length },
+    }, (res) => {
+      const parts = [];
+      res.on('data', (c) => parts.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(parts).toString('utf8');
+        const status = res.statusCode || 0;
+        resolve({ status, ok: status >= 200 && status < 300, text: async () => text,
+          json: async () => JSON.parse(text) });
+      });
+      res.on('error', reject);
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout after ${timeoutMs / 1000}s`)));
+    req.on('error', reject);
+    req.end(buf);
+  });
+}
 
 const ROUTER_URL = process.env.VISIONCLAW_URL || 'http://127.0.0.1:8000/visionclaw/webhook';
 const AUTH_DIR = path.join(__dirname, 'wa_auth');
@@ -196,7 +227,7 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
         try {
           const tf = new FormData();
           tf.append('audio', new Blob([audioMedia.buf], { type: audioMedia.mime }), audioMedia.name);
-          const tr = await fetch(TRANSCRIBE_URL, { method: 'POST', body: tf, signal: AbortSignal.timeout(120000) });
+          const tr = await postForm(TRANSCRIBE_URL, tf);
           const tb = await tr.json().catch(() => ({}));
           const spoken = tr.ok ? (tb.text || '').trim() : '';
           console.log(`transcribe response (${tr.status}): ${JSON.stringify(spoken)} | normalized: ${JSON.stringify(normalizeText(spoken))}`);
@@ -241,7 +272,7 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
       let reply, imagePath;
       try {
-        const res = await fetch(ROUTER_URL, { method: 'POST', body: form, signal: AbortSignal.timeout(960000) });
+        const res = await postForm(ROUTER_URL, form);
         const body = await res.json().catch(() => ({}));
         reply = res.ok ? (body.tts_reply || body.reply || '').trim() : `router error ${res.status}`;
         imagePath = res.ok ? body.image_path : undefined;
