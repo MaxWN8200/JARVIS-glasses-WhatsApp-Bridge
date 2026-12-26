@@ -151,7 +151,7 @@ def _get_genai_client():
         raise HTTPException(503, "GEMINI_API_KEY is not set; Gemini tier unavailable")
     if _genai_client is None or _genai_key != api_key:
         from google import genai
-        _genai_client = genai.Client(api_key=api_key)
+        _genai_client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
         _genai_key = api_key
     return _genai_client
 
