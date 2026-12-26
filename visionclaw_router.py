@@ -310,6 +310,12 @@ def run_gemini_agent(prompt: str, media: list, previous_interaction_id: Optional
     kwargs: dict = {"agent": agent, "input": content, "background": True}
     if previous_interaction_id:
         kwargs["previous_interaction_id"] = previous_interaction_id
+    if "antigravity" in agent:
+        # Antigravity requires an execution environment: an existing env ID string
+        # (VISIONCLAW_GEMINI_ENV_ID) or a remote EnvironmentParam {"type": "remote", ...}.
+        env_id = os.environ.get("VISIONCLAW_GEMINI_ENV_ID")
+        kwargs["environment"] = env_id or {"type": "remote", "mode": "on_demand"}
+        kwargs["agent_config"] = {"type": "antigravity"}
     inter = client.interactions.create(**kwargs)
     deadline = time.time() + GEMINI_AGENT_TIMEOUT
     while getattr(inter, "status", "completed") in ("in_progress", "queued", "pending", "running"):
